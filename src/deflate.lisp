@@ -80,8 +80,22 @@
         (setf (aref a l) i)))
     a))
 
-(defun dist-index (d)
+(defun %dist-index-slow (d)
   (let ((i 0)) (loop while (and (< i 29) (>= d (aref *dist-base* (1+ i)))) do (incf i)) i))
+
+;;; zlib's two-level table: D-1 below 256 directly, else (D-1)/128 -- every code from 16 up
+;;; starts at a multiple of 128 (+1).  The linear search ran four times per match per block.
+(defvar *dist-index-table*
+  (let ((v (make-array 512 :element-type '(unsigned-byte 8))))
+    (dotimes (i 256) (setf (aref v i) (%dist-index-slow (1+ i))))
+    (loop for j from 2 below 256 do (setf (aref v (+ 256 j)) (%dist-index-slow (1+ (* j 128)))))
+    v))
+
+(defun dist-index (d)
+  (let ((d1 (1- d)))
+    (if (< d1 256)
+        (aref *dist-index-table* d1)
+        (aref *dist-index-table* (+ 256 (ash d1 -7))))))
 
 (defun emit-literal (bw b) (bw-huff bw (aref *lit-code* b) (aref *lit-len* b)))
 
@@ -144,7 +158,10 @@
 
 (defun huffman-lengths (freq n maxbits)
   "Optimal code lengths (each <= MAXBITS) for symbols 0..N-1 with counts FREQ.
-   Unused symbols get length 0."
+   Unused symbols get length 0.  A package is a weight and a TREE: a symbol, or a cons of the
+   two trees it pairs -- O(1) to form, where a flat symbol list was an APPEND per pair at every
+   level, merged as fresh lists (most of a small block's time, and most of what it consed).
+   Ties merge leaf-first, as MERGE's S1 did, so the lengths are the same."
   (let ((lengths (make-array n :initial-element 0)) (used '()))
     (dotimes (i n) (when (plusp (aref freq i)) (push i used)))
     (setf used (sort used (lambda (a b) (< (aref freq a) (aref freq b)))))
@@ -152,20 +169,38 @@
       (cond
         ((zerop m) lengths)
         ((= m 1) (setf (aref lengths (first used)) 1) lengths)   ; a lone symbol: 1 bit
-        (t (let* ((orig (mapcar (lambda (i) (cons (aref freq i) (list i))) used))
-                  (packages orig))
+        (t (let* ((cap (* 2 m))
+                  (ow (make-array m)) (ot (make-array m))     ; the leaves, by weight
+                  (pw (make-array cap)) (pt (make-array cap)) ; this level's packages
+                  (qw (make-array cap)) (qt (make-array cap)) ; the next level's
+                  (len m))
+             (let ((k 0)) (dolist (i used) (setf (svref ow k) (aref freq i) (svref ot k) i) (incf k)))
+             (replace pw ow) (replace pt ot)
              (dotimes (level (1- maxbits))                       ; build up to MAXBITS levels
-               (let ((paired '()) (p packages))
-                 (loop while (and p (cdr p)) do
-                   (push (cons (+ (car (first p)) (car (second p)))
-                               (append (cdr (first p)) (cdr (second p)))) paired)
-                   (setf p (cddr p)))
-                 (setf packages (merge 'list (copy-list orig) (nreverse paired) #'< :key #'car))))
-             (let ((take (- (* 2 m) 2)) (i 0))                   ; first 2m-2 packages
-               (dolist (pk packages)
-                 (when (>= i take) (return))
-                 (dolist (sym (cdr pk)) (incf (aref lengths sym)))
-                 (incf i)))
+               ;; pair this level's packages in place (pairs are in weight order already), then
+               ;; merge them with the leaves into Q
+               (let ((np (floor len 2)))
+                 (dotimes (j np)
+                   (setf (svref pw j) (+ (svref pw (* 2 j)) (svref pw (1+ (* 2 j))))
+                         (svref pt j) (cons (svref pt (* 2 j)) (svref pt (1+ (* 2 j))))))
+                 (let ((a 0) (b 0) (o 0))
+                   (loop while (and (< a m) (< b np)) do
+                     (if (< (svref pw b) (svref ow a))
+                         (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b))
+                         (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a)))
+                     (incf o))
+                   (loop while (< a m) do
+                     (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a) o (1+ o)))
+                   (loop while (< b np) do
+                     (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b) o (1+ o)))
+                   (setf len o)))
+               (rotatef pw qw) (rotatef pt qt))
+             (labels ((walk (tr)                                 ; a tree is <= MAXBITS deep
+                        (if (consp tr)
+                            (progn (walk (car tr)) (walk (cdr tr)))
+                            (incf (aref lengths tr)))))
+               (dotimes (i (min len (- (* 2 m) 2)))              ; first 2m-2 packages
+                 (walk (svref pt i))))
              lengths))))))
 
 ;;; ---- token frequencies / sizing / emission ----------------------------------
