@@ -102,11 +102,21 @@
 (defun hash3 (data i)
   (logand (logxor (ash (aref data i) 8) (ash (aref data (+ i 1)) 4) (aref data (+ i 2))) #xffff))
 
-(defun lz77 (data start end head prev max-chain)
+;;; A token is a fixnum: a literal byte (0..255), or a match, LEN (3..258) above bit 16 and
+;;; DIST (1..32768) below -- never under 256, and no cons per match.
+(declaim (inline %match %match-len %match-dist))
+(defun %match (len dist) (logior (ash len 16) dist))
+(defun %match-len (tok) (ash tok -16))
+(defun %match-dist (tok) (logand tok #xffff))
+
+(defun lz77 (data start end head prev max-chain &optional tokens)
   "Greedy LZ77 of DATA[START:END] -> a vector of tokens: a byte (0..255) for a
-   literal, or (len . dist) for a match.  HEAD/PREV persist across calls, so a
+   literal, or a match (%MATCH).  TOKENS, an adjustable vector, is reused when given.  HEAD/PREV persist across calls, so a
    streamed block can reference data from an earlier flush (within 32 KB)."
-  (let ((tokens (make-array 256 :adjustable t :fill-pointer 0)) (pos start) (wmask (1- +window+)))
+  (let ((tokens (if tokens
+                    (progn (setf (fill-pointer tokens) 0) tokens)
+                    (make-array 256 :adjustable t :fill-pointer 0)))
+        (pos start) (wmask (1- +window+)))
     (labels ((mlen (a b)
                (let ((l 0) (lim (min +max-match+ (- end b))))
                  (loop while (and (< l lim) (= (aref data (+ a l)) (aref data (+ b l)))) do (incf l)) l))
@@ -123,7 +133,7 @@
                 (setf cand (aref prev (logand cand wmask)) chain (1+ chain)))
               (insert pos)
               (if (>= best +min-match+)
-                  (progn (vector-push-extend (cons best (- pos bp)) tokens)
+                  (progn (vector-push-extend (%match best (- pos bp)) tokens)
                          (loop for k from 1 below best while (<= (+ pos k +min-match+) end) do (insert (+ pos k)))
                          (incf pos best))
                   (progn (vector-push-extend (aref data pos) tokens) (incf pos))))
@@ -163,29 +173,29 @@
 (defun count-freqs (tokens)
   (let ((lit (make-array 286 :initial-element 0)) (dist (make-array 30 :initial-element 0)))
     (loop for tok across tokens do
-      (if (integerp tok) (incf (aref lit tok))
-          (progn (incf (aref lit (+ 257 (aref *len-sym* (car tok)))))
-                 (incf (aref dist (dist-index (cdr tok)))))))
+      (if (< tok 256) (incf (aref lit tok))
+          (progn (incf (aref lit (+ 257 (aref *len-sym* (%match-len tok)))))
+                 (incf (aref dist (dist-index (%match-dist tok)))))))
     (incf (aref lit 256))                                        ; end-of-block
     (values lit dist)))
 
 (defun token-bits (tokens lit-len dist-len)
   (let ((bits (aref lit-len 256)))
     (loop for tok across tokens do
-      (if (integerp tok) (incf bits (aref lit-len tok))
-          (let ((li (aref *len-sym* (car tok))) (di (dist-index (cdr tok))))
+      (if (< tok 256) (incf bits (aref lit-len tok))
+          (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
             (incf bits (+ (aref lit-len (+ 257 li)) (aref *len-extra* li)
                           (aref dist-len di) (aref *dist-extra* di))))))
     bits))
 
 (defun emit-tokens (bw tokens lit-code lit-len dist-code dist-len)
   (loop for tok across tokens do
-    (if (integerp tok) (bw-huff bw (aref lit-code tok) (aref lit-len tok))
-        (let ((li (aref *len-sym* (car tok))) (di (dist-index (cdr tok))))
+    (if (< tok 256) (bw-huff bw (aref lit-code tok) (aref lit-len tok))
+        (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
           (bw-huff bw (aref lit-code (+ 257 li)) (aref lit-len (+ 257 li)))
-          (when (plusp (aref *len-extra* li)) (bw-put bw (- (car tok) (aref *len-base* li)) (aref *len-extra* li)))
+          (when (plusp (aref *len-extra* li)) (bw-put bw (- (%match-len tok) (aref *len-base* li)) (aref *len-extra* li)))
           (bw-huff bw (aref dist-code di) (aref dist-len di))
-          (when (plusp (aref *dist-extra* di)) (bw-put bw (- (cdr tok) (aref *dist-base* di)) (aref *dist-extra* di))))))
+          (when (plusp (aref *dist-extra* di)) (bw-put bw (- (%match-dist tok) (aref *dist-base* di)) (aref *dist-extra* di))))))
   (bw-huff bw (aref lit-code 256) (aref lit-len 256)))          ; end-of-block
 
 (defun rle-code-lengths (cl)
@@ -277,10 +287,10 @@
                (emit-tokens bw tokens (canonical-codes lit-lengths) lit-lengths
                             (canonical-codes dist-lengths) dist-lengths)))))))))
 
-(defun deflate-block (bw data start end final head prev max-chain)
+(defun deflate-block (bw data start end final head prev max-chain &optional tokens)
   "Emit DATA[START:END] as one DEFLATE block (best of stored/fixed/dynamic).
    HEAD/PREV are the persistent hash tables (matches can reach earlier flushes)."
-  (emit-block bw data start end (lz77 data start end head prev max-chain) final))
+  (emit-block bw data start end (lz77 data start end head prev max-chain tokens) final))
 
 (defun emit-sync-marker (bw)
   "Z_SYNC_FLUSH: an empty stored block (byte-aligns; decoder flushes so far)."
@@ -457,7 +467,8 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (data (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (head (make-array 65536 :element-type 'fixnum :initial-element -1))
   (prev (make-array +window+ :element-type 'fixnum :initial-element -1))
-  (bw (%make-bitw)) (processed 0) (a 1) (b 0) (header nil) (max-chain 128))
+  (bw (%make-bitw)) (processed 0) (a 1) (b 0) (header nil) (max-chain 128)
+  (tokens (make-array 4096 :adjustable t :fill-pointer 0)))   ; LZ77's, reused each flush
 
 (defun make-zstream (&key (max-chain 128)) (%make-zstream :max-chain max-chain))
 
@@ -518,7 +529,7 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
     (deflate-block zw d (zstream-processed zs) (fill-pointer d) nil
-                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs))
+                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
     (setf (zstream-processed zs) (fill-pointer d))
     (emit-sync-marker zw)
     (%zstream-slide zs)
