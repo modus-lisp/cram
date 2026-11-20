@@ -21,11 +21,23 @@
 ;;;;
 ;;;; Public API:
 ;;;;   (lzma-compress bytes &key (lc 3) (lp 0) (pb 2) (dict-size 2^23)
-;;;;                             (nice-len 273) (depth 256) (end-marker t))
+;;;;                             (nice-len 273) (depth 256) (end-marker t) dict)
 ;;;;       -> a fresh (unsigned-byte 8) vector: the raw stream
-;;;;   (lzma-decompress stream &key (lc 3) (lp 0) (pb 2) size (start 0))
+;;;;   (lzma-decompress stream &key (lc 3) (lp 0) (pb 2) size (start 0) dict)
 ;;;;       -> (values the output, the index in STREAM after what was used)
 ;;;;       SIZE: stop after that many bytes; NIL: stop at the end marker
+;;;;   (lzma-prepare-dict octets) -> a DICT for many LZMA-COMPRESS calls
+;;;;
+;;;; A PRESET DICTIONARY (DICT): bytes both sides already hold, as if they had
+;;;; just been output -- matches and rep distances may reach back into them, and
+;;;; the first literal's previous byte is the dictionary's last.  Position
+;;;; contexts (PB, LP) count from the stream's first byte, not the dictionary's.
+;;;; Many small streams against one dictionary -- independently decodable blocks
+;;;; of code, each primed with code the decoder has in memory anyway -- pack far
+;;;; closer to one stream than blocks alone do.  For many calls with one
+;;;; dictionary, LZMA-PREPARE-DICT hashes it once.  (liblzma's preset_dict is the
+;;;; same idea; its position contexts count from the dictionary's start, so the
+;;;; two agree only when the dictionary's length is a multiple of 2^max(PB, LP).)
 
 (in-package #:cram)
 
@@ -125,15 +137,17 @@
 ;;; ---- the encoder ------------------------------------------------------------
 
 (defstruct (lzma-enc (:constructor %make-lzma-enc))
-  rc model (state 0) (reps (list 1 1 1 1)) (data nil :type octets))
+  rc model (state 0) (reps (list 1 1 1 1)) (data nil :type octets)
+  (origin 0 :type fixnum))              ; where the input starts in DATA (after a dict)
 
 (defun lzma-enc-literal (e pos)
   (let* ((m (lzma-enc-model e)) (rc (lzma-enc-rc e)) (data (lzma-enc-data e))
          (lc (lzma-model-lc m)) (lp (lzma-model-lp m))
-         (pos-state (logand pos (- (ash 1 (lzma-model-pb m)) 1)))
+         (rel (- pos (lzma-enc-origin e)))
+         (pos-state (logand rel (- (ash 1 (lzma-model-pb m)) 1)))
          (state (lzma-enc-state e))
          (prev (if (> pos 0) (aref data (- pos 1)) 0))
-         (base (* #x300 (+ (ash (logand pos (- (ash 1 lp) 1)) lc) (ash prev (- lc 8)))))
+         (base (* #x300 (+ (ash (logand rel (- (ash 1 lp) 1)) lc) (ash prev (- lc 8)))))
          (probs (lzma-model-literal m))
          (byte (aref data pos)))
     (rc-bit rc (lzma-model-is-match m) (+ (* state 16) pos-state) 0)
@@ -166,7 +180,8 @@
 
 (defun lzma-enc-match (e pos dist len)
   (let* ((m (lzma-enc-model e)) (rc (lzma-enc-rc e))
-         (pos-state (logand pos (- (ash 1 (lzma-model-pb m)) 1))) (state (lzma-enc-state e)))
+         (pos-state (logand (- pos (lzma-enc-origin e)) (- (ash 1 (lzma-model-pb m)) 1)))
+         (state (lzma-enc-state e)))
     (rc-bit rc (lzma-model-is-match m) (+ (* state 16) pos-state) 1)
     (rc-bit rc (lzma-model-is-rep m) state 0)
     (rc-len rc (lzma-model-len m) len pos-state)
@@ -178,7 +193,8 @@
 (defun lzma-enc-rep (e pos idx len)
   "Rep distance IDX (0-3) at LEN; LEN 1 with IDX 0 is a SHORTREP."
   (let* ((m (lzma-enc-model e)) (rc (lzma-enc-rc e))
-         (pos-state (logand pos (- (ash 1 (lzma-model-pb m)) 1))) (state (lzma-enc-state e))
+         (pos-state (logand (- pos (lzma-enc-origin e)) (- (ash 1 (lzma-model-pb m)) 1)))
+         (state (lzma-enc-state e))
          (reps (lzma-enc-reps e)))
     (rc-bit rc (lzma-model-is-match m) (+ (* state 16) pos-state) 1)
     (rc-bit rc (lzma-model-is-rep m) state 1)
@@ -200,7 +216,8 @@
 
 (defun lzma-enc-end-marker (e pos)
   (let* ((m (lzma-enc-model e)) (rc (lzma-enc-rc e))
-         (pos-state (logand pos (- (ash 1 (lzma-model-pb m)) 1))) (state (lzma-enc-state e)))
+         (pos-state (logand (- pos (lzma-enc-origin e)) (- (ash 1 (lzma-model-pb m)) 1)))
+         (state (lzma-enc-state e)))
     (rc-bit rc (lzma-model-is-match m) (+ (* state 16) pos-state) 1)
     (rc-bit rc (lzma-model-is-rep m) state 0)
     (rc-len rc (lzma-model-len m) 2 pos-state)
@@ -214,16 +231,61 @@
     (loop while (and (< n limit) (= (aref data (+ a n)) (aref data (+ b n)))) do (incf n))
     n))
 
-(defun lzma-compress (bytes &key (lc 3) (lp 0) (pb 2) (dict-size (ash 1 23))
-                                 (nice-len 273) (depth 256) (end-marker t))
+(defconstant +lzma-hash-bits+ 16)
+
+(defstruct (lzma-dict (:constructor %make-lzma-dict))
+  "A preset dictionary hashed once (LZMA-PREPARE-DICT): its bytes at the start
+   of DATA, its positions in HEAD / CHAIN as LZMA-COMPRESS's match finder keeps
+   them, INSERTED of them."
+  (data nil :type octets) (length 0 :type fixnum) head chain (inserted 0 :type fixnum))
+
+(defun lzma-dict-room (d n)
+  "D's DATA and CHAIN, grown to hold the dictionary and N more bytes."
+  (let ((need (+ (lzma-dict-length d) n)))
+    (when (< (length (lzma-dict-data d)) need)
+      (let ((v (make-array need :element-type '(unsigned-byte 8)))
+            (c (make-array need :element-type 'fixnum :initial-element -1)))
+        (replace v (lzma-dict-data d) :end2 (lzma-dict-length d))
+        (replace c (lzma-dict-chain d) :end2 (lzma-dict-length d))
+        (setf (lzma-dict-data d) v (lzma-dict-chain d) c)))
+    d))
+
+(defun lzma-prepare-dict (bytes)
+  "BYTES as a preset dictionary for LZMA-COMPRESS's DICT, hashed once."
   (let* ((n (length bytes))
-         (data (let ((v (make-array n :element-type '(unsigned-byte 8))))
-                 (replace v bytes) v))
-         (hash-bits 16)
-         (head (make-array (ash 1 hash-bits) :element-type 'fixnum :initial-element -1))
+         (data (make-array n :element-type '(unsigned-byte 8)))
+         (head (make-array (ash 1 +lzma-hash-bits+) :element-type 'fixnum :initial-element -1))
          (chain (make-array (max n 1) :element-type 'fixnum :initial-element -1))
-         (e (%make-lzma-enc :rc (make-rc-enc) :model (make-lzma-model lc lp pb) :data data))
-         (inserted 0))
+         (p 0))
+    (replace data bytes)
+    (loop while (< (+ p 2) n)
+          do (let ((h (logand (logxor (aref data p) (ash (aref data (+ p 1)) 5)
+                                      (ash (aref data (+ p 2)) 10))
+                              (- (ash 1 +lzma-hash-bits+) 1))))
+               (setf (aref chain p) (aref head h) (aref head h) p)
+               (incf p)))
+    (%make-lzma-dict :data data :length n :head head :chain chain :inserted p)))
+
+(defun lzma-compress (bytes &key (lc 3) (lp 0) (pb 2) (dict-size (ash 1 23))
+                                 (nice-len 273) (depth 256) (end-marker t) dict)
+  (let* ((d (cond ((null dict) nil)
+                  ((lzma-dict-p dict) dict)
+                  (t (lzma-prepare-dict dict))))
+         (origin (if d (lzma-dict-length d) 0))
+         (n (+ origin (length bytes)))
+         (hash-bits +lzma-hash-bits+)
+         (data (if d
+                   (let ((v (lzma-dict-data (lzma-dict-room d (length bytes)))))
+                     (replace v bytes :start1 origin) v)
+                   (let ((v (make-array n :element-type '(unsigned-byte 8))))
+                     (replace v bytes) v)))
+         (head (if d
+                   (copy-seq (lzma-dict-head d))
+                   (make-array (ash 1 hash-bits) :element-type 'fixnum :initial-element -1)))
+         (chain (if d (lzma-dict-chain d) (make-array (max n 1) :element-type 'fixnum :initial-element -1)))
+         (e (%make-lzma-enc :rc (make-rc-enc) :model (make-lzma-model lc lp pb) :data data
+                            :origin origin))
+         (inserted (if d (lzma-dict-inserted d) 0)))
     (declare (type octets data) (type fixnum inserted))
     (labels ((hash (p) (logand (logxor (aref data p) (ash (aref data (+ p 1)) 5)
                                        (ash (aref data (+ p 2)) 10))
@@ -267,7 +329,7 @@
       ;; one when its distance is far smaller --, a rep when it is nearly as
       ;; long, a far length-2 match dropped, then a look one byte ahead that
       ;; may make this a literal.
-      (let ((pos 0))
+      (let ((pos origin))
         (declare (type fixnum pos))
         (loop while (< pos n)
               do (let* ((avail (min +lzma-match-max+ (- n pos)))
@@ -341,10 +403,14 @@
 
 ;;; ---- the decoder ------------------------------------------------------------
 
-(defun lzma-decompress (stream &key (lc 3) (lp 0) (pb 2) size (start 0))
+(defun lzma-decompress (stream &key (lc 3) (lp 0) (pb 2) size (start 0) dict)
   (let* ((m (make-lzma-model lc lp pb))
          (in start) (range #xFFFFFFFF) (code 0)
-         (out (make-array (or size 65536) :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+         (origin (length dict))
+         (out (let ((o (make-array (+ origin (or size 65536)) :element-type '(unsigned-byte 8)
+                                                              :adjustable t :fill-pointer origin)))
+                (when dict (replace o dict))
+                o))
          (state 0) (rep0 1) (rep1 1) (rep2 1) (rep3 1)
          (pb-mask (- (ash 1 pb) 1)) (lp-mask (- (ash 1 lp) 1)))
     (labels ((next-byte ()
@@ -384,13 +450,13 @@
                         (t (+ 16 (tree probs (- 258 1) 8))))))
              (out-byte (b) (vector-push-extend b out))
              (back (d) (aref out (- (fill-pointer out) d)))
-             (done () (and size (>= (fill-pointer out) size))))
+             (done () (and size (>= (fill-pointer out) (+ origin size)))))
       (dotimes (i 5) (setq code (logand (logior (ash code 8) (next-byte)) #xFFFFFFFF)))
       (loop until (done)
-            do (let* ((pos (fill-pointer out)) (pos-state (logand pos pb-mask)))
+            do (let* ((pos (- (fill-pointer out) origin)) (pos-state (logand pos pb-mask)))
                  (if (zerop (dbit (lzma-model-is-match m) (+ (* state 16) pos-state)))
                      ;; a literal
-                     (let* ((prev (if (> pos 0) (back 1) 0))
+                     (let* ((prev (if (> (fill-pointer out) 0) (back 1) 0))
                             (probs (lzma-model-literal m))
                             (base (* #x300 (+ (ash (logand pos lp-mask) lc) (ash prev (- lc 8)))))
                             (symbol 1))
@@ -443,6 +509,6 @@
                          (error "lzma: a distance of ~D at ~D" rep0 (fill-pointer out)))
                        (dotimes (k l)
                          (unless (done) (out-byte (back rep0)))))))))
-    (let ((v (make-array (fill-pointer out) :element-type '(unsigned-byte 8))))
-      (replace v out)
+    (let ((v (make-array (- (fill-pointer out) origin) :element-type '(unsigned-byte 8))))
+      (replace v out :start2 origin)
       (values v in))))

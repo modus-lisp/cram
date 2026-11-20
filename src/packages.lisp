@@ -23,7 +23,7 @@
    ;; an explicit argument and an unimplemented one signals.
    #:lzw-decode
    ;; LZMA (src/lzma.lisp): raw LZMA1 streams both ways, as xz --format=raw reads them
-   #:lzma-compress #:lzma-decompress
+   #:lzma-compress #:lzma-decompress #:lzma-prepare-dict
    ;; tar (src/tar.lisp): the OTHER half of `.tar.gz`.  Reader only.  Entry names are untrusted
    ;; input -- see the file header -- so the extractors refuse an escaping name by default.
    #:tar-extract #:tar-list #:tar-do-entries #:tar-safe-name-p

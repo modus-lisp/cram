@@ -42,4 +42,32 @@
 (round-trip "matches past 273" (octets 3000 (lambda (i) (mod (floor i 600) 3))) :nice-len 273)
 (check (< (round-trip "compresses" (octets 100000 (lambda (i) (mod i 97)))) 2000) "a periodic input compresses")
 
+;; A PRESET DICTIONARY: matches and reps into it, the first literal's previous
+;; byte its last, position contexts from the stream's start (an odd-length
+;; dictionary checks that); one prepared dictionary for several blocks.
+(defun dict-trip (label dict v &rest keys)
+  (let* ((c (apply #'cram:lzma-compress v :dict dict keys))
+         (raw (if (typep dict 'cram::lzma-dict) (subseq (cram::lzma-dict-data dict) 0 (cram::lzma-dict-length dict)) dict))
+         (d (cram:lzma-decompress c :lc (getf keys :lc 3) :lp (getf keys :lp 0) :pb (getf keys :pb 2)
+                                    :size (length v) :dict raw)))
+    (check (equalp d v) (format nil "~A: with its dictionary" label))
+    (length c)))
+(let* ((text (octets 20000 (lambda (i) (logand (* (floor i 3) 37) 255))))
+       (dict (subseq text 0 15001))
+       (block (subseq text 15001)))
+  (dict-trip "dict, odd length" dict block :lc 2 :lp 1 :pb 2 :end-marker nil)
+  (check (< (dict-trip "dict helps" dict block :end-marker nil)
+            (/ (length (cram:lzma-compress block :end-marker nil)) 2))
+         "a dictionary holding the input's like shrinks it")
+  (dict-trip "dict, first byte a rep into it" (octets 4 (lambda (i) (declare (ignore i)) 9))
+             (octets 100 (lambda (i) (declare (ignore i)) 9)) :end-marker nil))
+(let* ((dict (octets 40000 (lambda (i) (logand (+ (* i i) (floor i 7)) 255))))
+       (prep (cram:lzma-prepare-dict dict)))
+  (dotimes (k 4)
+    (dict-trip (format nil "prepared dict, block ~D" k) prep
+               (octets (+ 3000 (* k 5000)) (lambda (i) (aref dict (mod (+ (* k 977) (* i 3)) 40000))))
+               :lc 2 :lp 1 :pb 2 :end-marker nil))
+  ;; the prepared dictionary is not changed by a block
+  (check (equalp (subseq (cram::lzma-dict-data prep) 0 40000) dict) "a prepared dictionary stays as it was"))
+
 (format t "~D checks, ~D failed~%LZMA-ROUNDTRIP ~A~%" *checks* *fails* (if (zerop *fails*) "PASS" "FAIL"))
