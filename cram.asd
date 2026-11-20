@@ -4,8 +4,8 @@
   :description "The stack's compression library, pure Common Lisp, no FFI and no
 dependencies.  DEFLATE/zlib (RFC 1950/1951) both ways, including a persistent,
 SYNC-FLUSHable stream — the Z_SYNC_FLUSH that RFB's ZRLE/Tight need and salza2
-doesn't expose; output is standard zlib, decodable by any inflate.  Plus LZW
-decoding for the formats that use it (GIF today; TIFF and PDF's LZWDecode are the
+doesn't expose; output is standard zlib, decodable by any inflate.  Plus LZMA (raw LZMA1)
+both ways, and LZW decoding for the formats that use it (GIF today; TIFF and PDF's LZWDecode are the
 same algorithm with different packing).  Codecs live HERE and not inside whichever
 image format first needed one."
   :version "0.0.1"
@@ -15,7 +15,7 @@ image format first needed one."
   :serial t
   :components ((:module "src" :serial t
                 :components ((:file "packages") (:file "deflate") (:file "inflate") (:file "inflate-stream")
-                             (:file "prefix") (:file "lzw") (:file "tar")))))
+                             (:file "prefix") (:file "lzw") (:file "tar") (:file "lzma")))))
 
 (asdf:defsystem :cram/test
   :description "Round-trip cram both ways, cross-checked against chipz + salza2."
