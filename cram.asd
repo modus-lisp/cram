@@ -15,7 +15,7 @@ image format first needed one."
   :serial t
   :components ((:module "src" :serial t
                 :components ((:file "packages") (:file "deflate") (:file "inflate") (:file "inflate-stream")
-                             (:file "prefix") (:file "lzw") (:file "tar") (:file "lzma") (:file "crc16") (:file "adc")))))
+                             (:file "prefix") (:file "lzw") (:file "tar") (:file "lzma") (:file "crc16") (:file "adc") (:file "zip")))))
 
 (asdf:defsystem :cram/test
   :description "Round-trip cram both ways, cross-checked against chipz + salza2."

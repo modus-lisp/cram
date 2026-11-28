@@ -34,6 +34,25 @@ it immediately while the compression window carries over. That's what the VNC/RF
 second value — so you can find where one stream ends inside a bigger buffer (git
 objects packed back-to-back, say), and decode the next at that offset.
 
+## zip
+
+`src/zip.lisp` writes zip archives, reproducibly: every entry stamped 1980-01-01, no extra
+fields, entries in the order added, each file DEFLATEd (a raw `make-zstream :raw t` fed 64 KB
+at a time, so a file is never held whole) or STORED when that is smaller, Unix modes in the
+external attributes so executables unzip as 0755.  No Zip64 (65534 entries, 4 GiB): past
+that it signals.
+
+```lisp
+(with-open-file (s "out.zip" :direction :output :element-type '(unsigned-byte 8))
+  (cram:with-zip-writer (zw s)
+    (cram:zip-add-directory zw "top/")
+    (cram:zip-add-file zw "top/run.sh" #p"run.sh" :mode #o755)   ; a path, read in blocks
+    (cram:zip-add-file zw "top/data" octets)))                   ; or an octet vector
+```
+
+`test/zip.sh WORKDIR sbcl modus` checks it with Info-ZIP `unzip -t`, Python's `zipfile` and
+`7zz t`, compares every file and mode, and requires the two Lisps' zips to be the same bytes.
+
 ## Status & disclaimer
 
 Small and young: fixed-Huffman only (no dynamic-Huffman blocks yet), greedy

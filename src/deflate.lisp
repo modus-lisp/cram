@@ -503,9 +503,13 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (head (make-array 65536 :element-type 'fixnum :initial-element -1))
   (prev (make-array +window+ :element-type 'fixnum :initial-element -1))
   (bw (%make-bitw)) (processed 0) (a 1) (b 0) (header nil) (max-chain 128)
+  (raw nil)                                                    ; raw DEFLATE: no zlib header or Adler-32
   (tokens (make-array 4096 :adjustable t :fill-pointer 0)))   ; LZ77's, reused each flush
 
-(defun make-zstream (&key (max-chain 128)) (%make-zstream :max-chain max-chain))
+(defun make-zstream (&key (max-chain 128) raw)
+  "A persistent compressor.  RAW makes it raw DEFLATE (RFC 1951), as zip and gzip carry it:
+   no zlib header, and FINISH writes no Adler-32."
+  (%make-zstream :max-chain max-chain :raw raw))
 
 (defun compress (zs bytes &key (start 0) (end (length bytes)))
   "Feed BYTES[START,END) into the stream (buffered until the next SYNC-FLUSH /
@@ -517,12 +521,13 @@ whether a client needs a fresh copy -- then reports a change that is only a time
     (replace d bytes :start1 s :start2 start :end2 end)
     ;; the checksum runs over the caller's BYTES, not over D: D is an adjustable array, which
     ;; ADLER-STEP's typed loop does not take, and BYTES is the same bytes in order.
-    (multiple-value-bind (a b) (adler-step bytes start end (zstream-a zs) (zstream-b zs))
-      (setf (zstream-a zs) a (zstream-b zs) b)))
+    (unless (zstream-raw zs)
+      (multiple-value-bind (a b) (adler-step bytes start end (zstream-a zs) (zstream-b zs))
+        (setf (zstream-a zs) a (zstream-b zs) b))))
   (values))
 
 (defun %maybe-header (zs)
-  (unless (zstream-header zs)
+  (unless (or (zstream-header zs) (zstream-raw zs))
     (vector-push-extend #x78 (bitw-out (zstream-bw zs)))
     (vector-push-extend #x01 (bitw-out (zstream-bw zs)))
     (setf (zstream-header zs) t)))
@@ -570,6 +575,19 @@ whether a client needs a fresh copy -- then reports a change that is only a time
     (%zstream-slide zs)
     (bw-take zw)))
 
+(defun flush-block (zs)
+  "Compress everything fed since the last flush as one non-final block, with no sync
+   marker, and return the whole bytes produced.  The block need not end on a byte: its last
+   bits are held for the next flush or FINISH.  For a compressor fed in pieces -- a big file
+   read a buffer at a time -- that never holds the whole input: call it after each piece."
+  (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
+    (%maybe-header zs)
+    (deflate-block zw d (zstream-processed zs) (fill-pointer d) nil
+                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
+    (setf (zstream-processed zs) (fill-pointer d))
+    (%zstream-slide zs)
+    (bw-take zw)))
+
 (defun sync-flush-stored (zs)
   "Like SYNC-FLUSH but emits the pending data as STORED blocks — no LZ77 match
    search, so a big/incompressible flush costs a bulk copy + adler, not a deep
@@ -593,8 +611,9 @@ whether a client needs a fresh copy -- then reports a change that is only a time
                    (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs))
     (setf (zstream-processed zs) (fill-pointer d))
     (bw-align zw)
-    (let ((adler (logior (ash (zstream-b zs) 16) (zstream-a zs))))
-      (dolist (sh '(24 16 8 0)) (vector-push-extend (logand (ash adler (- sh)) #xff) (bitw-out zw))))
+    (unless (zstream-raw zs)
+      (let ((adler (logior (ash (zstream-b zs) 16) (zstream-a zs))))
+        (dolist (sh '(24 16 8 0)) (vector-push-extend (logand (ash adler (- sh)) #xff) (bitw-out zw)))))
     (bw-take zw)))
 
 (defun reset (zs)

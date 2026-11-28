@@ -13,7 +13,9 @@
    ;; compress: one-shot
    #:zlib-compress #:gzip-compress #:deflate-compress #:adler32 #:crc32 #:crc32-update #:crc32c #:crc16 #:crc16-update #:adc-decompress
    ;; compress: persistent stream (the reason this exists) make -> compress* -> sync-flush* [-> finish]
-   #:make-zstream #:zstream #:compress #:sync-flush #:sync-flush-stored #:finish #:reset
+   #:make-zstream #:zstream #:compress #:sync-flush #:sync-flush-stored #:flush-block #:finish #:reset
+   ;; zip (src/zip.lisp): a reproducible zip WRITER -- DEFLATE or STORE per file, Unix modes
+   #:make-zip-writer #:with-zip-writer #:zip-writer #:zip-add-file #:zip-add-directory #:zip-finish
    ;; decompress (returns (values bytes consumed-input-bytes))
    #:zlib-decompress #:deflate-decompress #:gzip-decompress
    ;; decompress a stream through READ and SINK functions, never holding it whole
