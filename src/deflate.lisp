@@ -123,36 +123,64 @@
 (defun %match-len (tok) (ash tok -16))
 (defun %match-dist (tok) (logand tok #xffff))
 
+(defmacro %define-lz77 (name &rest declarations)
+  "LZ77's loop as function NAME, with DECLARATIONS about DATA, HEAD and PREV."
+  `(defun ,name (data start end head prev max-chain tokens)
+     (declare ,@declarations (type fixnum start end max-chain))
+     (let ((pos start) (wmask (1- +window+)))
+       (declare (type fixnum pos wmask))
+       (labels ((mlen (a b)
+                  (declare (type fixnum a b))
+                  (let ((l 0) (lim (min +max-match+ (- end b))))
+                    (declare (type fixnum l lim))
+                    (loop while (and (< l lim) (= (aref data (+ a l)) (aref data (+ b l)))) do (incf l))
+                    l))
+                (insert (i)
+                  (declare (type fixnum i))
+                  (let ((h (hash3 data i)))
+                    (setf (aref prev (logand i wmask)) (aref head h) (aref head h) i))))
+         (declare (inline mlen insert))
+         (loop while (< pos end) do
+           (if (<= (+ pos +min-match+) end)
+               (let ((best 0) (bp -1) (cand (aref head (hash3 data pos))) (chain 0))
+                 (declare (type fixnum best bp cand chain))
+                 (loop while (and (>= cand 0) (<= (- pos cand) +window+) (< chain max-chain)) do
+                   (let ((l (mlen cand pos)))
+                     (when (> l best) (setf best l bp cand))
+                     (when (>= best +max-match+) (return)))
+                   (setf cand (aref prev (logand cand wmask)) chain (1+ chain)))
+                 (insert pos)
+                 (if (>= best +min-match+)
+                     (progn (vector-push-extend (%match best (- pos bp)) tokens)
+                            (loop for k fixnum from 1 below best while (<= (+ pos k +min-match+) end)
+                                  do (insert (+ pos k)))
+                            (incf pos best))
+                     (progn (vector-push-extend (aref data pos) tokens) (incf pos))))
+               (progn (vector-push-extend (aref data pos) tokens) (incf pos)))))
+       tokens)))
+
+;;; Two arms of one loop: the typed one for what the stream and the one-shot calls pass
+;;; (simple octet vectors, and HEAD/PREV as they make them), and a generic one for any other
+;;; vector.  TYPEP decides, so a wrong guess is the slow arm, never a misread.
+(%define-lz77 %lz77-octets
+  (type (simple-array (unsigned-byte 8) (*)) data)
+  (type (simple-array fixnum (65536)) head)
+  (type (simple-array fixnum (32768)) prev)
+  (optimize (speed 3)))
+(%define-lz77 %lz77-generic)
+
 (defun lz77 (data start end head prev max-chain &optional tokens)
   "Greedy LZ77 of DATA[START:END] -> a vector of tokens: a byte (0..255) for a
    literal, or a match (%MATCH).  TOKENS, an adjustable vector, is reused when given.  HEAD/PREV persist across calls, so a
    streamed block can reference data from an earlier flush (within 32 KB)."
   (let ((tokens (if tokens
                     (progn (setf (fill-pointer tokens) 0) tokens)
-                    (make-array 256 :adjustable t :fill-pointer 0)))
-        (pos start) (wmask (1- +window+)))
-    (labels ((mlen (a b)
-               (let ((l 0) (lim (min +max-match+ (- end b))))
-                 (loop while (and (< l lim) (= (aref data (+ a l)) (aref data (+ b l)))) do (incf l)) l))
-             (insert (i)
-               (let ((h (hash3 data i)))
-                 (setf (aref prev (logand i wmask)) (aref head h) (aref head h) i))))
-      (loop while (< pos end) do
-        (if (<= (+ pos +min-match+) end)
-            (let ((best 0) (bp -1) (cand (aref head (hash3 data pos))) (chain 0))
-              (loop while (and (>= cand 0) (<= (- pos cand) +window+) (< chain max-chain)) do
-                (let ((l (mlen cand pos)))
-                  (when (> l best) (setf best l bp cand))
-                  (when (>= best +max-match+) (return)))
-                (setf cand (aref prev (logand cand wmask)) chain (1+ chain)))
-              (insert pos)
-              (if (>= best +min-match+)
-                  (progn (vector-push-extend (%match best (- pos bp)) tokens)
-                         (loop for k from 1 below best while (<= (+ pos k +min-match+) end) do (insert (+ pos k)))
-                         (incf pos best))
-                  (progn (vector-push-extend (aref data pos) tokens) (incf pos))))
-            (progn (vector-push-extend (aref data pos) tokens) (incf pos)))))
-    tokens))
+                    (make-array 256 :adjustable t :fill-pointer 0))))
+    (if (and (typep data '(simple-array (unsigned-byte 8) (*)))
+             (typep head '(simple-array fixnum (65536)))
+             (typep prev '(simple-array fixnum (32768))))
+        (%lz77-octets data start end head prev max-chain tokens)
+        (%lz77-generic data start end head prev max-chain tokens))))
 
 ;;; ---- length-limited Huffman (boundary package-merge) ------------------------
 
@@ -499,7 +527,10 @@ whether a client needs a fresh copy -- then reports a change that is only a time
 ;;; ---- persistent stream (make -> compress* -> sync-flush* [-> finish]) -------
 
 (defstruct (zstream (:constructor %make-zstream))
-  (data (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  ;; a SIMPLE octet vector and its fill index, not an adjustable vector: LZ77's typed arm
+  ;; reads it directly (an adjustable vector's every AREF is a generic call on SBCL)
+  (data (make-array 4096 :element-type '(unsigned-byte 8)))
+  (fill 0)
   (head (make-array 65536 :element-type 'fixnum :initial-element -1))
   (prev (make-array +window+ :element-type 'fixnum :initial-element -1))
   (bw (%make-bitw)) (processed 0) (a 1) (b 0) (header nil) (max-chain 128)
@@ -514,13 +545,14 @@ whether a client needs a fresh copy -- then reports a change that is only a time
 (defun compress (zs bytes &key (start 0) (end (length bytes)))
   "Feed BYTES[START,END) into the stream (buffered until the next SYNC-FLUSH /
    FINISH).  Bulk-copied (not pushed byte by byte) so feeding a big buffer is fast."
-  (let* ((d (zstream-data zs)) (s (fill-pointer d)) (n (- end start)) (need (+ s n)))
-    (when (> need (array-dimension d 0))
-      (adjust-array d (max need (* 2 (array-dimension d 0)))))
-    (setf (fill-pointer d) need)
+  (let* ((d (zstream-data zs)) (s (zstream-fill zs)) (n (- end start)) (need (+ s n)))
+    (when (> need (length d))
+      (let ((new (make-array (max need (* 2 (length d))) :element-type '(unsigned-byte 8))))
+        (replace new d :end2 s)
+        (setf d new (zstream-data zs) new)))
+    (setf (zstream-fill zs) need)
     (replace d bytes :start1 s :start2 start :end2 end)
-    ;; the checksum runs over the caller's BYTES, not over D: D is an adjustable array, which
-    ;; ADLER-STEP's typed loop does not take, and BYTES is the same bytes in order.
+    ;; the checksum runs over the caller's BYTES: the same bytes in order, and already there.
     (unless (zstream-raw zs)
       (multiple-value-bind (a b) (adler-step bytes start end (zstream-a zs) (zstream-b zs))
         (setf (zstream-a zs) a (zstream-b zs) b))))
@@ -548,8 +580,8 @@ whether a client needs a fresh copy -- then reports a change that is only a time
       (let* ((d (zstream-data zs))
              (off (* +window+ (floor (- p +window+) +window+)))
              (head (zstream-head zs)) (prev (zstream-prev zs)))
-        (replace d d :start2 off :end2 (fill-pointer d))
-        (setf (fill-pointer d) (- (fill-pointer d) off)
+        (replace d d :start2 off :end2 (zstream-fill zs))
+        (setf (zstream-fill zs) (- (zstream-fill zs) off)
               (zstream-processed zs) (- p off))
         ;; modus: the runtime's own loop (one native instruction on x86-64)
         #+modus
@@ -568,9 +600,9 @@ whether a client needs a fresh copy -- then reports a change that is only a time
    for RFB).  The zlib header prefixes the first flush's output."
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
-    (deflate-block zw d (zstream-processed zs) (fill-pointer d) nil
+    (deflate-block zw d (zstream-processed zs) (zstream-fill zs) nil
                    (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
-    (setf (zstream-processed zs) (fill-pointer d))
+    (setf (zstream-processed zs) (zstream-fill zs))
     (emit-sync-marker zw)
     (%zstream-slide zs)
     (bw-take zw)))
@@ -582,9 +614,9 @@ whether a client needs a fresh copy -- then reports a change that is only a time
    read a buffer at a time -- that never holds the whole input: call it after each piece."
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
-    (deflate-block zw d (zstream-processed zs) (fill-pointer d) nil
+    (deflate-block zw d (zstream-processed zs) (zstream-fill zs) nil
                    (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
-    (setf (zstream-processed zs) (fill-pointer d))
+    (setf (zstream-processed zs) (zstream-fill zs))
     (%zstream-slide zs)
     (bw-take zw)))
 
@@ -596,8 +628,8 @@ whether a client needs a fresh copy -- then reports a change that is only a time
    link has bandwidth to spare (LAN) and the frame is large/incompressible."
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
-    (emit-stored* zw d (zstream-processed zs) (fill-pointer d) nil)
-    (setf (zstream-processed zs) (fill-pointer d))
+    (emit-stored* zw d (zstream-processed zs) (zstream-fill zs) nil)
+    (setf (zstream-processed zs) (zstream-fill zs))
     (emit-sync-marker zw)
     (%zstream-slide zs)
     (bw-take zw)))
@@ -607,9 +639,9 @@ whether a client needs a fresh copy -- then reports a change that is only a time
    Returns the remaining bytes."
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
-    (deflate-block zw d (zstream-processed zs) (fill-pointer d) t
+    (deflate-block zw d (zstream-processed zs) (zstream-fill zs) t
                    (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs))
-    (setf (zstream-processed zs) (fill-pointer d))
+    (setf (zstream-processed zs) (zstream-fill zs))
     (bw-align zw)
     (unless (zstream-raw zs)
       (let ((adler (logior (ash (zstream-b zs) 16) (zstream-a zs))))
@@ -618,7 +650,7 @@ whether a client needs a fresh copy -- then reports a change that is only a time
 
 (defun reset (zs)
   "Reset the stream to a fresh state (new zlib stream)."
-  (setf (fill-pointer (zstream-data zs)) 0 (zstream-processed zs) 0
+  (setf (zstream-fill zs) 0 (zstream-processed zs) 0
         (zstream-a zs) 1 (zstream-b zs) 0 (zstream-header zs) nil)
   (fill (zstream-head zs) -1) (fill (zstream-prev zs) -1)
   (setf (fill-pointer (bitw-out (zstream-bw zs))) 0
