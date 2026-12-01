@@ -50,7 +50,7 @@ that it signals.
     (cram:zip-add-file zw "top/data" octets)))                   ; or an octet vector
 ```
 
-`test/zip.sh WORKDIR sbcl modus` checks it with Info-ZIP `unzip -t`, Python's `zipfile` and
+`test/zip.sh WORKDIR "$LISP" modus` checks it with Info-ZIP `unzip -t`, Python's `zipfile` and
 `7zz t`, compares every file and mode, and requires the two Lisps' zips to be the same bytes.
 
 ## Status & disclaimer
@@ -73,18 +73,29 @@ would.
 
 ## Build & test
 
-Pure Common Lisp, no dependencies (the test uses chipz as an oracle).
+Pure Common Lisp, no dependencies (the tests use chipz and salza2 as oracles, from
+Quicklisp).
 
 ```lisp
 (push #p"/path/to/cram/" asdf:*central-registry*)
 (asdf:load-system "cram")
 ```
 
+Run the tests (offline; a few seconds):
+
 ```sh
-./run-tests.sh        # loads cram + chipz, round-trips, exits non-zero on failure
+bin/test
+# cram: every test passed
 ```
 
-or from a REPL: `(asdf:load-system "cram/test")` then `(cram/test:run-tests)`.
+That is DEFLATE/zlib both ways against chipz and salza2, tar against archives `tar`
+built (GNU tar or bsdtar), the streamed inflate, and the ADC, CRC-16 and
+LZMA round-trip tests.  `bin/test` is a Lisp file that runs on `$LISP` (default `sbcl`):
+`LISP=modus bin/test`.  In a running image, `(asdf:test-system "cram")` is the same.
+
+By hand, since they need outside programs: `$LISP --script test/lzma-xz.lisp` checks
+LZMA against xz, `test/zip.sh WORKDIR "$LISP" modus` checks the zip writer against
+Info-ZIP, Python and 7-Zip, and `test/ratio.lisp` compares ratios with salza2.
 
 ## Not yet
 

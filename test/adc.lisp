@@ -1,7 +1,7 @@
 ;;;; test/adc.lisp -- ADC-DECOMPRESS on streams built opcode by opcode from the
 ;;;; format (each of the three opcodes at its limits, an overlapping run, the
 ;;;; errors).  The whole-disk check is fs-apple's NDIF test, against real Disk
-;;;; Copy 6 images.  sbcl --script; the last line is "ADC PASS" or "ADC FAIL".
+;;;; Copy 6 images.  $LISP --script; the last line is "ADC PASS" or "ADC FAIL".
 
 (unless (find-package "CRAM")
   (load (merge-pathnames "../src/packages.lisp" *load-truename*))

@@ -1,9 +1,9 @@
 #!/bin/sh
 # test/zip.sh -- cram's zip writer, checked by readers that are not cram.
 #
-#   test/zip.sh WORKDIR [LISP ...]        e.g. test/zip.sh /tmp/zt sbcl modus
+#   test/zip.sh WORKDIR [LISP ...]        e.g. test/zip.sh /tmp/zt "$LISP" modus
 #
-# For each LISP (default: sbcl), `LISP --script test/zip.lisp WORKDIR/LISP` writes a zip,
+# For each LISP (default: $LISP, else sbcl), `LISP --script test/zip.lisp WORKDIR/LISP` writes a zip,
 # and then: Info-ZIP's `unzip -t` tests it (UNZIP_BIN=... to name the binary), Python's zipfile
 # tests it (testzip), 7-Zip's `7zz t` too where it is installed, every file extracted by unzip is compared byte for byte with what was
 # put in, and every entry's Unix mode (as unzip restores it, and as the external attributes
@@ -12,7 +12,7 @@
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 W=${1:?usage: test/zip.sh WORKDIR [LISP ...]}; shift
-[ $# -gt 0 ] || set -- sbcl
+[ $# -gt 0 ] || set -- "${LISP:-sbcl}"
 UNZIP_BIN=${UNZIP_BIN:-unzip}
 fail=0
 first=

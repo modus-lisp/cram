@@ -1,7 +1,7 @@
 ;;;; test/lzma-xz.lisp -- src/lzma.lisp against xz (XZ Utils): xz decodes our
 ;;;; streams, and we decode xz's, at the LC / LP / PB settings modus's Mac
 ;;;; floppies use and xz's defaults.  SBCL (sb-ext:run-program; xz on PATH).
-;;;;   sbcl --script test/lzma-xz.lisp [FILE ...]
+;;;;   $LISP --script test/lzma-xz.lisp [FILE ...]
 ;;;; With no FILE, synthetic inputs.  The last line is "LZMA-XZ PASS" or "... FAIL".
 
 (load (merge-pathnames "../src/packages.lisp" *load-truename*))

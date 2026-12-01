@@ -1,6 +1,6 @@
 ;;;; test/zip.lisp -- write a zip with cram's writer; test/zip.sh checks it from outside.
 ;;;;
-;;;;   sbcl --script test/zip.lisp OUTDIR      (or modus --script)
+;;;;   $LISP --script test/zip.lisp OUTDIR      (LISP=sbcl or modus)
 ;;;;
 ;;;; Writes OUTDIR/test.zip and, for every file entry, OUTDIR/expect/NAME (the same bytes,
 ;;;; written directly) and OUTDIR/expect.txt (NAME MODE per line).  The entries cover what a

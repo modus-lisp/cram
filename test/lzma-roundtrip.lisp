@@ -1,5 +1,5 @@
 ;;;; test/lzma-roundtrip.lisp -- src/lzma.lisp against itself: every kind of
-;;;; input through LZMA-COMPRESS and back.  Portable CL (sbcl --script, or Modus,
+;;;; input through LZMA-COMPRESS and back.  Portable CL ($LISP --script, or Modus,
 ;;;; with CRAM loaded first or this file's loads).  The last line is
 ;;;; "LZMA-ROUNDTRIP PASS" or "LZMA-ROUNDTRIP FAIL".  test/lzma-xz.lisp is the
 ;;;; oracle: xz's own encoder and decoder against ours.

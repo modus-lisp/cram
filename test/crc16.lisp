@@ -1,5 +1,5 @@
 ;;;; test/crc16.lisp -- CRC16 against the published check values (the CRC
-;;;; catalogue's "123456789" for each variant).  sbcl --script; the last line is
+;;;; catalogue's "123456789" for each variant).  $LISP --script; the last line is
 ;;;; "CRC16 PASS" or "CRC16 FAIL".
 
 (unless (find-package "CRAM")

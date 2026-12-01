@@ -15,11 +15,18 @@ image format first needed one."
   :serial t
   :components ((:module "src" :serial t
                 :components ((:file "packages") (:file "deflate") (:file "inflate") (:file "inflate-stream")
-                             (:file "prefix") (:file "lzw") (:file "tar") (:file "lzma") (:file "crc16") (:file "adc") (:file "zip")))))
+                             (:file "prefix") (:file "lzw") (:file "tar") (:file "lzma") (:file "crc16") (:file "adc") (:file "zip"))))
+  :in-order-to ((asdf:test-op (asdf:test-op "cram/test"))))
 
 (asdf:defsystem :cram/test
   :description "Round-trip cram both ways, cross-checked against chipz + salza2."
   :depends-on ("cram" "chipz" "salza2" "uiop")
   :serial t
   :components ((:module "test" :serial t
-                :components ((:file "oracle") (:file "tar-oracle") (:file "inflate-stream")))))
+                :components ((:file "oracle") (:file "tar-oracle") (:file "inflate-stream")
+                             (:file "standalone"))))   ; adc, crc16, lzma-roundtrip, in the image
+  ;; A failure signals an error: test-op ignores what PERFORM returns.
+  :perform (asdf:test-op (o c)
+             (unless (and (uiop:symbol-call :cram/test :run-tests)
+                          (uiop:symbol-call :cram/test :run-standalone))
+               (error "cram: tests failed"))))
