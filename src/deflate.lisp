@@ -11,16 +11,35 @@
 
 ;;; ---- bit writer (DEFLATE packs bits LSB-first; Huffman codes MSB-first) -----
 
+;;; OUT is a SIMPLE octet vector and its fill index, grown (doubled) when full and never shrunk:
+;;; a stream's writer is the same buffer for the stream's whole life, so a flush allocates
+;;; nothing for its bytes.  (An adjustable vector's VECTOR-PUSH-EXTEND is a generic call per
+;;; byte -- on modus it consed per byte.)
 (defstruct (bitw (:constructor %make-bitw))
-  (out (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  (out (make-array 4096 :element-type '(unsigned-byte 8)) :type (simple-array (unsigned-byte 8) (*)))
+  (fill 0 :type fixnum)
   (acc 0) (n 0))
+
+(defun %bw-room (bw k)
+  "BW's buffer, with room for K more bytes."
+  (let* ((o (bitw-out bw)) (need (+ (bitw-fill bw) k)))
+    (if (<= need (length o))
+        o
+        (let ((new (make-array (max need (* 2 (length o))) :element-type '(unsigned-byte 8))))
+          (replace new o :end2 (bitw-fill bw))
+          (setf (bitw-out bw) new)))))
+
+(declaim (inline %bw-byte))
+(defun %bw-byte (bw b)
+  (let ((o (%bw-room bw 1)) (f (bitw-fill bw)))
+    (setf (aref o f) (logand b #xff) (bitw-fill bw) (1+ f))))
 
 (defun bw-put (bw val nbits)
   "Write the low NBITS of VAL, least-significant bit first."
   (setf (bitw-acc bw) (logior (bitw-acc bw) (ash (logand val (1- (ash 1 nbits))) (bitw-n bw))))
   (incf (bitw-n bw) nbits)
   (loop while (>= (bitw-n bw) 8) do
-    (vector-push-extend (logand (bitw-acc bw) #xff) (bitw-out bw))
+    (%bw-byte bw (bitw-acc bw))
     (setf (bitw-acc bw) (ash (bitw-acc bw) -8))
     (decf (bitw-n bw) 8)))
 
@@ -32,15 +51,22 @@
 (defun bw-align (bw)
   "Pad to a byte boundary with zero bits."
   (when (plusp (bitw-n bw))
-    (vector-push-extend (logand (bitw-acc bw) #xff) (bitw-out bw))
+    (%bw-byte bw (bitw-acc bw))
     (setf (bitw-acc bw) 0 (bitw-n bw) 0)))
 
 (defun bw-take (bw)
-  "The bytes emitted so far (must be byte-aligned); clears the output buffer."
-  (let ((v (make-array (fill-pointer (bitw-out bw)) :element-type '(unsigned-byte 8))))
-    (replace v (bitw-out bw))
-    (setf (fill-pointer (bitw-out bw)) 0)
+  "The bytes emitted so far (must be byte-aligned), as a fresh vector; clears the output."
+  (let ((v (make-array (bitw-fill bw) :element-type '(unsigned-byte 8))))
+    (replace v (bitw-out bw) :end2 (bitw-fill bw))
+    (setf (bitw-fill bw) 0)
     v))
+
+(defun bw-take-shared (bw)
+  "(values BUFFER END): the bytes emitted so far in BW's own buffer, which the next write
+   overwrites; clears the output."
+  (let ((end (bitw-fill bw)))
+    (setf (bitw-fill bw) 0)
+    (values (bitw-out bw) end)))
 
 ;;; ---- fixed Huffman + length/distance tables (RFC 1951 §3.2) -----------------
 
@@ -55,6 +81,19 @@
       (setf code (ash (+ code (aref bl (1- bits))) 1) (aref next bits) code))
     (dotimes (i n codes)
       (let ((l (aref lengths i)))
+        (when (plusp l) (setf (aref codes i) (aref next l)) (incf (aref next l)))))))
+
+(defun %canonical-codes-into (lengths n codes bl next)
+  "CANONICAL-CODES for LENGTHS[0,N) into CODES, with BL and NEXT (16 long) as scratch."
+  (fill bl 0) (fill next 0)
+  (let ((code 0) (maxlen 0))
+    (dotimes (i n) (let ((l (aref lengths i))) (when (plusp l) (incf (aref bl l)) (setf maxlen (max maxlen l)))))
+    (setf (aref bl 0) 0)
+    (loop for bits from 1 to maxlen do
+      (setf code (ash (+ code (aref bl (1- bits))) 1) (aref next bits) code))
+    (dotimes (i n codes)
+      (let ((l (aref lengths i)))
+        (setf (aref codes i) 0)
         (when (plusp l) (setf (aref codes i) (aref next l)) (incf (aref next l)))))))
 
 (defparameter *lit-len*
@@ -116,6 +155,42 @@
 (defun hash3 (data i)
   (logand (logxor (ash (aref data i) 8) (ash (aref data (+ i 1)) 4) (aref data (+ i 2))) #xffff))
 
+;;; ---- a block's working storage ---------------------------------------------
+;;; Everything a block needs besides its output -- LZ77's tokens, the frequencies, the code
+;;; lengths and codes, package-merge's levels and trees -- in one record a stream keeps, every
+;;; array grown when a block needs more and never shrunk.  A block allocated all of them afresh
+;;; (and a cons per package): ~55 KB for a 900-byte RFB update on modus, collected 45 times a
+;;; second while a viewer watched a clock.  Package-merge's trees are nodes in LEFT/RIGHT (a
+;;; package is -1-NODE, a leaf its symbol), so the lengths are the ones the conses gave.
+(defconstant +pm-cap+ (* 2 286))
+
+(defstruct (dscratch (:constructor make-dscratch))
+  (tokens (make-array 4096 :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (ntokens 0 :type fixnum)
+  (lit-freq (make-array 286 :initial-element 0)) (dist-freq (make-array 30 :initial-element 0))
+  (lit-lengths (make-array 286 :initial-element 0)) (dist-lengths (make-array 30 :initial-element 0))
+  (lit-codes (make-array 286 :initial-element 0)) (dist-codes (make-array 30 :initial-element 0))
+  (cl (make-array 316 :initial-element 0))
+  (rle-sym (make-array 316 :initial-element 0)) (rle-extra (make-array 316 :initial-element 0))
+  (nrle 0 :type fixnum)
+  (cl-freq (make-array 19 :initial-element 0)) (cl-lengths (make-array 19 :initial-element 0))
+  (cl-codes (make-array 19 :initial-element 0))
+  (bl (make-array 16 :initial-element 0)) (next (make-array 16 :initial-element 0))
+  (used (make-array 286 :initial-element 0))
+  (ow (make-array 286 :initial-element 0)) (ot (make-array 286 :initial-element 0))
+  (pw (make-array +pm-cap+ :initial-element 0)) (pt (make-array +pm-cap+ :initial-element 0))
+  (qw (make-array +pm-cap+ :initial-element 0)) (qt (make-array +pm-cap+ :initial-element 0))
+  (left (make-array (* 15 +pm-cap+) :initial-element 0))
+  (right (make-array (* 15 +pm-cap+) :initial-element 0))
+  (stack (make-array 64 :initial-element 0))
+  (typed-head nil) (typed-prev nil))     ; the HEAD and PREV LZ77 last found of its typed arm's types
+
+(defun %grow-tokens (sc)
+  (let* ((old (dscratch-tokens sc))
+         (new (make-array (* 2 (length old)) :element-type 'fixnum)))
+    (replace new old)
+    (setf (dscratch-tokens sc) new)))
+
 ;;; A token is a fixnum: a literal byte (0..255), or a match, LEN (3..258) above bit 16 and
 ;;; DIST (1..32768) below -- never under 256, and no cons per match.
 (declaim (inline %match %match-len %match-dist))
@@ -124,22 +199,27 @@
 (defun %match-dist (tok) (logand tok #xffff))
 
 (defmacro %define-lz77 (name &rest declarations)
-  "LZ77's loop as function NAME, with DECLARATIONS about DATA, HEAD and PREV."
-  `(defun ,name (data start end head prev max-chain tokens)
+  "LZ77's loop as function NAME, with DECLARATIONS about DATA, HEAD and PREV: the tokens into
+   scratch SC's (grown as needed), their count in its NTOKENS."
+  `(defun ,name (data start end head prev max-chain sc)
      (declare ,@declarations (type fixnum start end max-chain))
-     (let ((pos start) (wmask (1- +window+)))
-       (declare (type fixnum pos wmask))
-       (labels ((mlen (a b)
-                  (declare (type fixnum a b))
-                  (let ((l 0) (lim (min +max-match+ (- end b))))
-                    (declare (type fixnum l lim))
-                    (loop while (and (< l lim) (= (aref data (+ a l)) (aref data (+ b l)))) do (incf l))
-                    l))
-                (insert (i)
-                  (declare (type fixnum i))
-                  (let ((h (hash3 data i)))
-                    (setf (aref prev (logand i wmask)) (aref head h) (aref head h) i))))
-         (declare (inline mlen insert))
+     (let ((pos start) (wmask (1- +window+))
+           (tv (dscratch-tokens sc)) (nt 0))
+       (declare (type fixnum pos wmask nt) (type (simple-array fixnum (*)) tv))
+       (macrolet ((emit (x)
+                    `(progn (when (= nt (length tv)) (setf tv (%grow-tokens sc)))
+                            (setf (aref tv nt) ,x nt (1+ nt)))))
+       ;; macros, not LABELS: on modus a local function closing over DATA, HEAD and PREV is a
+       ;; closure made at every call (256 bytes a block)
+       (macrolet ((mlen (a b)
+                    `(let* ((ma ,a) (mb ,b) (l 0) (lim (min +max-match+ (- end mb))))
+                       (declare (type fixnum ma mb l lim))
+                       (loop while (and (< l lim) (= (aref data (+ ma l)) (aref data (+ mb l)))) do (incf l))
+                       l))
+                  (insert (i)
+                    `(let* ((ii ,i) (h (hash3 data ii)))
+                       (declare (type fixnum ii))
+                       (setf (aref prev (logand ii wmask)) (aref head h) (aref head h) ii))))
          (loop while (< pos end) do
            (if (<= (+ pos +min-match+) end)
                (let ((best 0) (bp -1) (cand (aref head (hash3 data pos))) (chain 0))
@@ -151,13 +231,14 @@
                    (setf cand (aref prev (logand cand wmask)) chain (1+ chain)))
                  (insert pos)
                  (if (>= best +min-match+)
-                     (progn (vector-push-extend (%match best (- pos bp)) tokens)
+                     (progn (emit (%match best (- pos bp)))
                             (loop for k fixnum from 1 below best while (<= (+ pos k +min-match+) end)
                                   do (insert (+ pos k)))
                             (incf pos best))
-                     (progn (vector-push-extend (aref data pos) tokens) (incf pos))))
-               (progn (vector-push-extend (aref data pos) tokens) (incf pos)))))
-       tokens)))
+                     (progn (emit (aref data pos)) (incf pos))))
+               (progn (emit (aref data pos)) (incf pos))))))
+       (setf (dscratch-ntokens sc) nt)
+       sc)))
 
 ;;; Two arms of one loop: the typed one for what the stream and the one-shot calls pass
 ;;; (simple octet vectors, and HEAD/PREV as they make them), and a generic one for any other
@@ -169,121 +250,144 @@
   (optimize (speed 3)))
 (%define-lz77 %lz77-generic)
 
-(defun lz77 (data start end head prev max-chain &optional tokens)
-  "Greedy LZ77 of DATA[START:END] -> a vector of tokens: a byte (0..255) for a
-   literal, or a match (%MATCH).  TOKENS, an adjustable vector, is reused when given.  HEAD/PREV persist across calls, so a
-   streamed block can reference data from an earlier flush (within 32 KB)."
-  (let ((tokens (if tokens
-                    (progn (setf (fill-pointer tokens) 0) tokens)
-                    (make-array 256 :adjustable t :fill-pointer 0))))
-    (if (and (typep data '(simple-array (unsigned-byte 8) (*)))
-             (typep head '(simple-array fixnum (65536)))
-             (typep prev '(simple-array fixnum (32768))))
-        (%lz77-octets data start end head prev max-chain tokens)
-        (%lz77-generic data start end head prev max-chain tokens))))
+(defun lz77 (data start end head prev max-chain sc)
+  "Greedy LZ77 of DATA[START:END] -> scratch SC's tokens (its first NTOKENS): a byte (0..255)
+   for a literal, or a match (%MATCH).  HEAD/PREV persist across calls, so a streamed block
+   can reference data from an earlier flush (within 32 KB)."
+  ;; A stream's HEAD and PREV are checked once, and remembered: modus's TYPEP of a fixnum array
+  ;; type consed, at every block
+  (if (and (typep data '(simple-array (unsigned-byte 8) (*)))
+           (or (and (eq head (dscratch-typed-head sc)) (eq prev (dscratch-typed-prev sc)))
+               (and (typep head '(simple-array fixnum (65536)))
+                    (typep prev '(simple-array fixnum (32768)))
+                    (setf (dscratch-typed-head sc) head (dscratch-typed-prev sc) prev))))
+      (%lz77-octets data start end head prev max-chain sc)
+      (%lz77-generic data start end head prev max-chain sc)))
 
 ;;; ---- length-limited Huffman (boundary package-merge) ------------------------
 
-(defun huffman-lengths (freq n maxbits)
-  "Optimal code lengths (each <= MAXBITS) for symbols 0..N-1 with counts FREQ.
-   Unused symbols get length 0.  A package is a weight and a TREE: a symbol, or a cons of the
-   two trees it pairs -- O(1) to form, where a flat symbol list was an APPEND per pair at every
-   level, merged as fresh lists (most of a small block's time, and most of what it consed).
-   Ties merge leaf-first, as MERGE's S1 did, so the lengths are the same."
-  (let ((lengths (make-array n :initial-element 0)) (used '()))
-    (dotimes (i n) (when (plusp (aref freq i)) (push i used)))
-    (setf used (sort used (lambda (a b) (< (aref freq a) (aref freq b)))))
-    (let ((m (length used)))
-      (cond
-        ((zerop m) lengths)
-        ((= m 1) (setf (aref lengths (first used)) 1) lengths)   ; a lone symbol: 1 bit
-        (t (let* ((cap (* 2 m))
-                  (ow (make-array m)) (ot (make-array m))     ; the leaves, by weight
-                  (pw (make-array cap)) (pt (make-array cap)) ; this level's packages
-                  (qw (make-array cap)) (qt (make-array cap)) ; the next level's
-                  (len m))
-             (let ((k 0)) (dolist (i used) (setf (svref ow k) (aref freq i) (svref ot k) i) (incf k)))
-             (replace pw ow) (replace pt ot)
-             (dotimes (level (1- maxbits))                       ; build up to MAXBITS levels
-               ;; pair this level's packages in place (pairs are in weight order already), then
-               ;; merge them with the leaves into Q
-               (let ((np (floor len 2)))
-                 (dotimes (j np)
-                   (setf (svref pw j) (+ (svref pw (* 2 j)) (svref pw (1+ (* 2 j))))
-                         (svref pt j) (cons (svref pt (* 2 j)) (svref pt (1+ (* 2 j))))))
-                 (let ((a 0) (b 0) (o 0))
-                   (loop while (and (< a m) (< b np)) do
-                     (if (< (svref pw b) (svref ow a))
-                         (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b))
-                         (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a)))
-                     (incf o))
-                   (loop while (< a m) do
-                     (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a) o (1+ o)))
-                   (loop while (< b np) do
-                     (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b) o (1+ o)))
-                   (setf len o)))
-               (rotatef pw qw) (rotatef pt qt))
-             (labels ((walk (tr)                                 ; a tree is <= MAXBITS deep
-                        (if (consp tr)
-                            (progn (walk (car tr)) (walk (cdr tr)))
-                            (incf (aref lengths tr)))))
-               (dotimes (i (min len (- (* 2 m) 2)))              ; first 2m-2 packages
-                 (walk (svref pt i))))
-             lengths))))))
+(defun huffman-lengths (freq n maxbits &optional (sc (make-dscratch)) (lengths (make-array n)))
+  "Optimal code lengths (each <= MAXBITS) for symbols 0..N-1 with counts FREQ, into LENGTHS
+   (returned).  Unused symbols get length 0.  A package is a weight and a TREE: a symbol, or
+   -1-K for node K of scratch SC's LEFT/RIGHT, the two trees it pairs.  Ties merge leaf-first,
+   so the lengths are the ones a merge of lists gave."
+  (fill lengths 0 :end n)
+  (let ((used (dscratch-used sc)) (m 0))
+    ;; the used symbols, highest first, then a stable sort by count (the list PUSH and SORT
+    ;; this replaced gave that order, and the order decides ties)
+    (loop for i from (1- n) downto 0 do (when (plusp (aref freq i)) (setf (svref used m) i) (incf m)))
+    (loop for k from 1 below m
+          do (let* ((x (svref used k)) (fx (aref freq x)) (j (1- k)))
+               (loop while (and (>= j 0) (> (aref freq (svref used j)) fx))
+                     do (setf (svref used (1+ j)) (svref used j)) (decf j))
+               (setf (svref used (1+ j)) x)))
+    (cond
+      ((zerop m) lengths)
+      ((= m 1) (setf (aref lengths (svref used 0)) 1) lengths)   ; a lone symbol: 1 bit
+      (t (let ((ow (dscratch-ow sc)) (ot (dscratch-ot sc))     ; the leaves, by weight
+               (pw (dscratch-pw sc)) (pt (dscratch-pt sc))     ; this level's packages
+               (qw (dscratch-qw sc)) (qt (dscratch-qt sc))     ; the next level's
+               (left (dscratch-left sc)) (right (dscratch-right sc)) (nodes 0)
+               (len m))
+           (dotimes (k m) (let ((i (svref used k))) (setf (svref ow k) (aref freq i) (svref ot k) i)))
+           (replace pw ow :end2 m) (replace pt ot :end2 m)
+           (dotimes (level (1- maxbits))                       ; build up to MAXBITS levels
+             ;; pair this level's packages in place (pairs are in weight order already), then
+             ;; merge them with the leaves into Q
+             (let ((np (floor len 2)))
+               (dotimes (j np)
+                 (setf (svref left nodes) (svref pt (* 2 j)) (svref right nodes) (svref pt (1+ (* 2 j))))
+                 (setf (svref pw j) (+ (svref pw (* 2 j)) (svref pw (1+ (* 2 j))))
+                       (svref pt j) (- -1 nodes))
+                 (incf nodes))
+               (let ((a 0) (b 0) (o 0))
+                 (loop while (and (< a m) (< b np)) do
+                   (if (< (svref pw b) (svref ow a))
+                       (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b))
+                       (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a)))
+                   (incf o))
+                 (loop while (< a m) do
+                   (setf (svref qw o) (svref ow a) (svref qt o) (svref ot a) a (1+ a) o (1+ o)))
+                 (loop while (< b np) do
+                   (setf (svref qw o) (svref pw b) (svref qt o) (svref pt b) b (1+ b) o (1+ o)))
+                 (setf len o)))
+             (rotatef pw qw) (rotatef pt qt))
+           ;; every leaf under the first 2m-2 packages is one bit of its code
+           (let ((stack (dscratch-stack sc)))
+             (dotimes (i (min len (- (* 2 m) 2)))
+               (let ((sp 1))
+                 (setf (svref stack 0) (svref pt i))
+                 (loop while (plusp sp) do
+                   (let ((tr (svref stack (decf sp))))
+                     (if (minusp tr)
+                         (let ((k (- -1 tr)))
+                           (setf (svref stack sp) (svref left k) (svref stack (1+ sp)) (svref right k))
+                           (incf sp 2))
+                         (incf (aref lengths tr))))))))
+           lengths)))))
 
 ;;; ---- token frequencies / sizing / emission ----------------------------------
 
-(defun count-freqs (tokens)
-  (let ((lit (make-array 286 :initial-element 0)) (dist (make-array 30 :initial-element 0)))
-    (loop for tok across tokens do
-      (if (< tok 256) (incf (aref lit tok))
-          (progn (incf (aref lit (+ 257 (aref *len-sym* (%match-len tok)))))
-                 (incf (aref dist (dist-index (%match-dist tok)))))))
+(defun count-freqs (sc)
+  "Scratch SC's literal/length and distance counts for its tokens, into its LIT-FREQ and
+   DIST-FREQ (returned as two values)."
+  (let ((lit (dscratch-lit-freq sc)) (dist (dscratch-dist-freq sc)) (tv (dscratch-tokens sc)))
+    (fill lit 0) (fill dist 0)
+    (dotimes (k (dscratch-ntokens sc))
+      (let ((tok (aref tv k)))
+        (if (< tok 256) (incf (aref lit tok))
+            (progn (incf (aref lit (+ 257 (aref *len-sym* (%match-len tok)))))
+                   (incf (aref dist (dist-index (%match-dist tok))))))))
     (incf (aref lit 256))                                        ; end-of-block
     (values lit dist)))
 
-(defun token-bits (tokens lit-len dist-len)
-  (let ((bits (aref lit-len 256)))
-    (loop for tok across tokens do
-      (if (< tok 256) (incf bits (aref lit-len tok))
-          (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
-            (incf bits (+ (aref lit-len (+ 257 li)) (aref *len-extra* li)
-                          (aref dist-len di) (aref *dist-extra* di))))))
+(defun token-bits (sc lit-len dist-len)
+  (let ((bits (aref lit-len 256)) (tv (dscratch-tokens sc)))
+    (dotimes (k (dscratch-ntokens sc))
+      (let ((tok (aref tv k)))
+        (if (< tok 256) (incf bits (aref lit-len tok))
+            (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
+              (incf bits (+ (aref lit-len (+ 257 li)) (aref *len-extra* li)
+                            (aref dist-len di) (aref *dist-extra* di)))))))
     bits))
 
-(defun emit-tokens (bw tokens lit-code lit-len dist-code dist-len)
-  (loop for tok across tokens do
-    (if (< tok 256) (bw-huff bw (aref lit-code tok) (aref lit-len tok))
-        (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
-          (bw-huff bw (aref lit-code (+ 257 li)) (aref lit-len (+ 257 li)))
-          (when (plusp (aref *len-extra* li)) (bw-put bw (- (%match-len tok) (aref *len-base* li)) (aref *len-extra* li)))
-          (bw-huff bw (aref dist-code di) (aref dist-len di))
-          (when (plusp (aref *dist-extra* di)) (bw-put bw (- (%match-dist tok) (aref *dist-base* di)) (aref *dist-extra* di))))))
+(defun emit-tokens (bw sc lit-code lit-len dist-code dist-len)
+  (let ((tv (dscratch-tokens sc)))
+    (dotimes (k (dscratch-ntokens sc))
+      (let ((tok (aref tv k)))
+        (if (< tok 256) (bw-huff bw (aref lit-code tok) (aref lit-len tok))
+            (let ((li (aref *len-sym* (%match-len tok))) (di (dist-index (%match-dist tok))))
+              (bw-huff bw (aref lit-code (+ 257 li)) (aref lit-len (+ 257 li)))
+              (when (plusp (aref *len-extra* li)) (bw-put bw (- (%match-len tok) (aref *len-base* li)) (aref *len-extra* li)))
+              (bw-huff bw (aref dist-code di) (aref dist-len di))
+              (when (plusp (aref *dist-extra* di)) (bw-put bw (- (%match-dist tok) (aref *dist-base* di)) (aref *dist-extra* di))))))))
   (bw-huff bw (aref lit-code 256) (aref lit-len 256)))          ; end-of-block
 
-(defun rle-code-lengths (cl)
-  "Run-length encode the code-length sequence CL into (symbol . extra) tokens
-   (symbols 0-15 = a length; 16 = repeat prev 3-6; 17 = zero 3-10; 18 = zero 11-138)."
-  (let ((out '()) (i 0) (n (length cl)))
-    (loop while (< i n) do
-      (let ((v (aref cl i)) (run 1))
-        (loop while (and (< (+ i run) n) (= (aref cl (+ i run)) v)) do (incf run))
-        (cond
-          ((zerop v)
-           (loop while (>= run 11) do (let ((r (min run 138))) (push (cons 18 (- r 11)) out) (incf i r) (decf run r)))
-           (loop while (>= run 3)  do (let ((r (min run 10)))  (push (cons 17 (- r 3))  out) (incf i r) (decf run r)))
-           (dotimes (k run) (push (cons 0 0) out) (incf i)))
-          (t (push (cons v 0) out) (incf i) (decf run)          ; the length itself
-             (loop while (>= run 3) do (let ((r (min run 6))) (push (cons 16 (- r 3)) out) (incf i r) (decf run r)))
-             (dotimes (k run) (push (cons v 0) out) (incf i))))))
-    (nreverse out)))
+(defun rle-code-lengths (cl n sc)
+  "Run-length encode the code-length sequence CL[0,N) into scratch SC's RLE-SYM/RLE-EXTRA
+   (symbols 0-15 = a length; 16 = repeat prev 3-6; 17 = zero 3-10; 18 = zero 11-138); the
+   count in its NRLE."
+  (let ((i 0) (o 0) (sym (dscratch-rle-sym sc)) (extra (dscratch-rle-extra sc)))
+    ;; a macro, not a FLET: a local function closing over O is a closure and a cell on modus
+    (macrolet ((out (a b) `(setf (svref sym o) ,a (svref extra o) ,b o (1+ o))))
+      (loop while (< i n) do
+        (let ((v (aref cl i)) (run 1))
+          (loop while (and (< (+ i run) n) (= (aref cl (+ i run)) v)) do (incf run))
+          (cond
+            ((zerop v)
+             (loop while (>= run 11) do (let ((r (min run 138))) (out 18 (- r 11)) (incf i r) (decf run r)))
+             (loop while (>= run 3)  do (let ((r (min run 10)))  (out 17 (- r 3)) (incf i r) (decf run r)))
+             (dotimes (k run) (out 0 0) (incf i)))
+            (t (out v 0) (incf i) (decf run)          ; the length itself
+               (loop while (>= run 3) do (let ((r (min run 6))) (out 16 (- r 3)) (incf i r) (decf run r)))
+               (dotimes (k run) (out v 0) (incf i)))))))
+    (setf (dscratch-nrle sc) o)))
 
 (defun bw-append (bw data start end)
   "Bulk-append the byte-aligned raw bytes DATA[start:end] to BW's output (one
    REPLACE, not a per-byte push) — so a stored block is a memcpy, not a loop."
-  (let* ((o (bitw-out bw)) (p (fill-pointer o)) (need (+ p (- end start))))
-    (when (> need (array-dimension o 0)) (adjust-array o (max need (* 2 (array-dimension o 0)))))
-    (setf (fill-pointer o) need)
+  (let* ((o (%bw-room bw (- end start))) (p (bitw-fill bw)))
+    (setf (bitw-fill bw) (+ p (- end start)))
     (replace o data :start1 p :start2 start :end2 end)))
 
 (defun emit-stored (bw data start end final)
@@ -292,10 +396,10 @@
   (bw-put bw (if final 1 0) 1) (bw-put bw 0 2)                  ; BFINAL, BTYPE=00
   (bw-align bw)
   (let ((len (- end start)))
-    (vector-push-extend (logand len #xff) (bitw-out bw))
-    (vector-push-extend (logand (ash len -8) #xff) (bitw-out bw))
-    (vector-push-extend (logand (lognot len) #xff) (bitw-out bw))
-    (vector-push-extend (logand (ash (lognot len) -8) #xff) (bitw-out bw))
+    (%bw-byte bw len)
+    (%bw-byte bw (ash len -8))
+    (%bw-byte bw (lognot len))
+    (%bw-byte bw (ash (lognot len) -8))
     (bw-append bw data start end)))
 
 (defun emit-stored* (bw data start end final)
@@ -307,28 +411,40 @@
             for e = (min end (+ s 65535))
             do (emit-stored bw data s e (and final (= e end))))))
 
-(defun emit-block (bw data start end tokens final)
+(defun %last-used (lengths default)
+  "The last index of LENGTHS with a nonzero length, else DEFAULT (POSITION-IF consed on modus)."
+  (loop for i from (1- (length lengths)) downto 0
+        when (plusp (aref lengths i)) return i
+        finally (return default)))
+
+(defun emit-block (bw data start end sc final)
   "Emit DATA[START:END] as the smallest of a stored / fixed-Huffman /
-   dynamic-Huffman block for TOKENS."
-  (multiple-value-bind (lit-freq dist-freq) (count-freqs tokens)
-    (let ((lit-lengths (huffman-lengths lit-freq 286 15))
-          (dist-lengths (huffman-lengths dist-freq 30 15)))
+   dynamic-Huffman block for scratch SC's tokens."
+  (multiple-value-bind (lit-freq dist-freq) (count-freqs sc)
+    (let ((lit-lengths (huffman-lengths lit-freq 286 15 sc (dscratch-lit-lengths sc)))
+          (dist-lengths (huffman-lengths dist-freq 30 15 sc (dscratch-dist-lengths sc))))
       (when (every #'zerop dist-lengths) (setf (aref dist-lengths 0) 1))  ; keep a valid dist tree
-      (let* ((hlit (max 257 (1+ (or (position-if #'plusp lit-lengths :from-end t) 256))))
-             (hdist (max 1 (1+ (or (position-if #'plusp dist-lengths :from-end t) 0))))
-             (cl (concatenate 'vector (subseq lit-lengths 0 hlit) (subseq dist-lengths 0 hdist)))
-             (rle (rle-code-lengths cl))
-             (cl-freq (make-array 19 :initial-element 0)))
-        (dolist (tk rle) (incf (aref cl-freq (car tk))))
-        (let* ((cl-lengths (huffman-lengths cl-freq 19 7))
+      (let* ((hlit (max 257 (1+ (%last-used lit-lengths 256))))
+             (hdist (max 1 (1+ (%last-used dist-lengths 0))))
+             (cl (dscratch-cl sc))
+             (cl-freq (dscratch-cl-freq sc))
+             (rsym (dscratch-rle-sym sc)) (rextra (dscratch-rle-extra sc)))
+        (replace cl lit-lengths :end2 hlit)
+        (replace cl dist-lengths :start1 hlit :end2 hdist)
+        (rle-code-lengths cl (+ hlit hdist) sc)
+        (fill cl-freq 0)
+        (dotimes (k (dscratch-nrle sc)) (incf (aref cl-freq (svref rsym k))))
+        (let* ((cl-lengths (huffman-lengths cl-freq 19 7 sc (dscratch-cl-lengths sc)))
+               (nrle (dscratch-nrle sc))
                (hclen 4))
           (loop for i from 18 downto 4 do
             (when (plusp (aref cl-lengths (aref *clen-order* i))) (setf hclen (1+ i)) (return)))
           (let* ((dyn-hdr (+ 3 5 5 4 (* 3 hclen)
-                             (loop for tk in rle sum (+ (aref cl-lengths (car tk))
-                                                        (case (car tk) (16 2) (17 3) (18 7) (t 0))))))
-                 (dyn-bits   (+ dyn-hdr (token-bits tokens lit-lengths dist-lengths)))
-                 (fixed-bits (+ 3 (token-bits tokens *lit-len* *dist-len*)))
+                             (loop for k below nrle
+                                   sum (let ((sy (svref rsym k)))
+                                         (+ (aref cl-lengths sy) (case sy (16 2) (17 3) (18 7) (t 0)))))))
+                 (dyn-bits   (+ dyn-hdr (token-bits sc lit-lengths dist-lengths)))
+                 (fixed-bits (+ 3 (token-bits sc *lit-len* *dist-len*)))
                  (stored-bits (* 8 (+ 5 (- end start)))))
             (cond
               ((and (<= stored-bits dyn-bits) (<= stored-bits fixed-bits))
@@ -338,28 +454,36 @@
                (emit-stored* bw data start end final))
               ((<= fixed-bits dyn-bits)
                (bw-put bw (if final 1 0) 1) (bw-put bw 1 2)     ; fixed
-               (emit-tokens bw tokens *lit-code* *lit-len* *dist-code* *dist-len*))
+               (emit-tokens bw sc *lit-code* *lit-len* *dist-code* *dist-len*))
               (t
                (bw-put bw (if final 1 0) 1) (bw-put bw 2 2)     ; dynamic
                (bw-put bw (- hlit 257) 5) (bw-put bw (- hdist 1) 5) (bw-put bw (- hclen 4) 4)
                (dotimes (i hclen) (bw-put bw (aref cl-lengths (aref *clen-order* i)) 3))
-               (let ((cl-code (canonical-codes cl-lengths)))
-                 (dolist (tk rle)
-                   (bw-huff bw (aref cl-code (car tk)) (aref cl-lengths (car tk)))
-                   (case (car tk) (16 (bw-put bw (cdr tk) 2)) (17 (bw-put bw (cdr tk) 3)) (18 (bw-put bw (cdr tk) 7)))))
-               (emit-tokens bw tokens (canonical-codes lit-lengths) lit-lengths
-                            (canonical-codes dist-lengths) dist-lengths)))))))))
+               (let ((cl-code (%canonical-codes-into cl-lengths 19 (dscratch-cl-codes sc)
+                                                     (dscratch-bl sc) (dscratch-next sc))))
+                 (dotimes (k nrle)
+                   (let ((sy (svref rsym k)) (ex (svref rextra k)))
+                     (bw-huff bw (aref cl-code sy) (aref cl-lengths sy))
+                     (case sy (16 (bw-put bw ex 2)) (17 (bw-put bw ex 3)) (18 (bw-put bw ex 7))))))
+               (emit-tokens bw sc
+                            (%canonical-codes-into lit-lengths 286 (dscratch-lit-codes sc)
+                                                   (dscratch-bl sc) (dscratch-next sc))
+                            lit-lengths
+                            (%canonical-codes-into dist-lengths 30 (dscratch-dist-codes sc)
+                                                   (dscratch-bl sc) (dscratch-next sc))
+                            dist-lengths)))))))))
 
-(defun deflate-block (bw data start end final head prev max-chain &optional tokens)
+(defun deflate-block (bw data start end final head prev max-chain &optional (sc (make-dscratch)))
   "Emit DATA[START:END] as one DEFLATE block (best of stored/fixed/dynamic).
-   HEAD/PREV are the persistent hash tables (matches can reach earlier flushes)."
-  (emit-block bw data start end (lz77 data start end head prev max-chain tokens) final))
+   HEAD/PREV are the persistent hash tables (matches can reach earlier flushes); SC the block's
+   working storage, which a stream keeps."
+  (emit-block bw data start end (lz77 data start end head prev max-chain sc) final))
 
 (defun emit-sync-marker (bw)
   "Z_SYNC_FLUSH: an empty stored block (byte-aligns; decoder flushes so far)."
   (bw-put bw 0 1) (bw-put bw 0 2)                        ; BFINAL=0, BTYPE=00 (stored)
   (bw-align bw)
-  (dolist (b '(0 0 #xff #xff)) (vector-push-extend b (bitw-out bw))))
+  (dolist (b '(0 0 #xff #xff)) (%bw-byte bw b)))
 
 ;;; ---- adler-32 (RFC 1950) ----------------------------------------------------
 
@@ -535,7 +659,7 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (prev (make-array +window+ :element-type 'fixnum :initial-element -1))
   (bw (%make-bitw)) (processed 0) (a 1) (b 0) (header nil) (max-chain 128)
   (raw nil)                                                    ; raw DEFLATE: no zlib header or Adler-32
-  (tokens (make-array 4096 :adjustable t :fill-pointer 0)))   ; LZ77's, reused each flush
+  (scratch (make-dscratch)))                                    ; every block's working storage
 
 (defun make-zstream (&key (max-chain 128) raw)
   "A persistent compressor.  RAW makes it raw DEFLATE (RFC 1951), as zip and gzip carry it:
@@ -560,8 +684,8 @@ whether a client needs a fresh copy -- then reports a change that is only a time
 
 (defun %maybe-header (zs)
   (unless (or (zstream-header zs) (zstream-raw zs))
-    (vector-push-extend #x78 (bitw-out (zstream-bw zs)))
-    (vector-push-extend #x01 (bitw-out (zstream-bw zs)))
+    (%bw-byte (zstream-bw zs) #x78)
+    (%bw-byte (zstream-bw zs) #x01)
     (setf (zstream-header zs) t)))
 
 ;;; THE STREAM KEEPS A WINDOW, NOT A HISTORY.  A match reaches back at most
@@ -594,18 +718,20 @@ whether a client needs a fresh copy -- then reports a change that is only a time
         (dotimes (i (length prev))
           (let ((v (aref prev i))) (setf (aref prev i) (if (>= v off) (- v off) -1))))))))
 
-(defun sync-flush (zs)
+(defun sync-flush (zs &key shared)
   "Compress everything fed since the last flush as a (non-final) block, then emit
    a Z_SYNC_FLUSH marker.  Returns the bytes produced (prefix them with a length
-   for RFB).  The zlib header prefixes the first flush's output."
+   for RFB).  The zlib header prefixes the first flush's output.
+   SHARED: (values BUFFER END) instead, the bytes in the stream's own buffer -- nothing
+   allocated, and good only until the stream's next call."
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
     (deflate-block zw d (zstream-processed zs) (zstream-fill zs) nil
-                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
+                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-scratch zs))
     (setf (zstream-processed zs) (zstream-fill zs))
     (emit-sync-marker zw)
     (%zstream-slide zs)
-    (bw-take zw)))
+    (if shared (bw-take-shared zw) (bw-take zw))))
 
 (defun flush-block (zs)
   "Compress everything fed since the last flush as one non-final block, with no sync
@@ -615,7 +741,7 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
     (deflate-block zw d (zstream-processed zs) (zstream-fill zs) nil
-                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-tokens zs))
+                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-scratch zs))
     (setf (zstream-processed zs) (zstream-fill zs))
     (%zstream-slide zs)
     (bw-take zw)))
@@ -640,12 +766,12 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (let ((zw (zstream-bw zs)) (d (zstream-data zs)))
     (%maybe-header zs)
     (deflate-block zw d (zstream-processed zs) (zstream-fill zs) t
-                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs))
+                   (zstream-head zs) (zstream-prev zs) (zstream-max-chain zs) (zstream-scratch zs))
     (setf (zstream-processed zs) (zstream-fill zs))
     (bw-align zw)
     (unless (zstream-raw zs)
       (let ((adler (logior (ash (zstream-b zs) 16) (zstream-a zs))))
-        (dolist (sh '(24 16 8 0)) (vector-push-extend (logand (ash adler (- sh)) #xff) (bitw-out zw)))))
+        (dolist (sh '(24 16 8 0)) (%bw-byte zw (ash adler (- sh))))))
     (bw-take zw)))
 
 (defun reset (zs)
@@ -653,6 +779,6 @@ whether a client needs a fresh copy -- then reports a change that is only a time
   (setf (zstream-fill zs) 0 (zstream-processed zs) 0
         (zstream-a zs) 1 (zstream-b zs) 0 (zstream-header zs) nil)
   (fill (zstream-head zs) -1) (fill (zstream-prev zs) -1)
-  (setf (fill-pointer (bitw-out (zstream-bw zs))) 0
+  (setf (bitw-fill (zstream-bw zs)) 0
         (bitw-acc (zstream-bw zs)) 0 (bitw-n (zstream-bw zs)) 0)
   zs)
